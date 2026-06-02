@@ -27,7 +27,7 @@ source .venv/bin/activate
 echo "📥 Installing Python packages..."
 pip install -r requirements.txt --quiet
 
-python3 -c "import gi, whisper, pynput, sounddevice; print('   ✅ All packages verified')"
+python3 -c "import gi, faster_whisper, pynput, sounddevice; print('   ✅ All packages verified')"
 
 # 2. Desktop entry (shows in app menu)
 DESKTOP_FILE="$HOME/.local/share/applications/dictate.desktop"
