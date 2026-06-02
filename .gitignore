@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+dictate.log
+dictate.py.bak
+config.json
