@@ -1,4 +1,3 @@
 faster-whisper
-pynput
-sounddevice
 numpy
+python-xlib

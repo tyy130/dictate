@@ -1,0 +1,311 @@
+{
+  "layout": {
+    "type": "layout",
+    "pages": [
+      "general",
+      "speech",
+      "advanced"
+    ],
+    "general": {
+      "type": "page",
+      "title": "General",
+      "sections": [
+        "s-service",
+        "s-hotkey",
+        "s-feedback"
+      ]
+    },
+    "speech": {
+      "type": "page",
+      "title": "Speech",
+      "sections": [
+        "s-mic",
+        "s-text"
+      ]
+    },
+    "advanced": {
+      "type": "page",
+      "title": "Performance",
+      "sections": [
+        "s-perf",
+        "s-tools"
+      ]
+    },
+    "s-service": {
+      "type": "section",
+      "title": "Dictate",
+      "keys": [
+        "autostart",
+        "restart-btn"
+      ]
+    },
+    "s-hotkey": {
+      "type": "section",
+      "title": "Hotkey",
+      "keys": [
+        "hotkey",
+        "max_locked_minutes"
+      ]
+    },
+    "s-feedback": {
+      "type": "section",
+      "title": "Feedback",
+      "keys": [
+        "audio_feedback"
+      ]
+    },
+    "s-mic": {
+      "type": "section",
+      "title": "Microphone and model",
+      "keys": [
+        "preferred_mic",
+        "model",
+        "language"
+      ]
+    },
+    "s-text": {
+      "type": "section",
+      "title": "Text clean-up",
+      "keys": [
+        "strip_fillers",
+        "spoken_punctuation"
+      ]
+    },
+    "s-perf": {
+      "type": "section",
+      "title": "Resources",
+      "keys": [
+        "idle_unload_minutes",
+        "beam_size",
+        "cpu_threads"
+      ]
+    },
+    "s-tools": {
+      "type": "section",
+      "title": "Troubleshooting",
+      "keys": [
+        "log-btn",
+        "config-btn"
+      ]
+    }
+  },
+  "autostart": {
+    "type": "switch",
+    "default": false,
+    "description": "Start Dictate when I log in"
+  },
+  "restart-btn": {
+    "type": "button",
+    "description": "Restart Dictate now",
+    "callback": "restartService"
+  },
+  "hotkey": {
+    "type": "combobox",
+    "default": "ctrl+space",
+    "description": "Hold to dictate",
+    "options": {
+      "Ctrl + Space": "ctrl+space",
+      "Ctrl + Shift + Space": "ctrl+shift+space",
+      "F9": "f9"
+    },
+    "tooltip": "Hold while you speak and release to type. Double-tap to lock recording on, then press once more to stop. Dictate takes this shortcut over while it runs."
+  },
+  "audio_feedback": {
+    "type": "switch",
+    "default": true,
+    "description": "Play chimes when recording starts and stops"
+  },
+  "preferred_mic": {
+    "type": "combobox",
+    "default": "",
+    "description": "Preferred microphone",
+    "options": {
+      "System default": ""
+    },
+    "tooltip": "Used whenever it is plugged in, otherwise the system default mic. The list shows the mics connected right now."
+  },
+  "model": {
+    "type": "combobox",
+    "default": "base",
+    "description": "Speech model",
+    "options": {
+      "Base (more accurate)": "base",
+      "Tiny, English only (fastest, lightest)": "tiny.en"
+    }
+  },
+  "language": {
+    "type": "combobox",
+    "default": "en",
+    "description": "Language",
+    "options": {
+      "Auto-detect": "",
+      "Afrikaans (af)": "af",
+      "Albanian (sq)": "sq",
+      "Amharic (am)": "am",
+      "Arabic (ar)": "ar",
+      "Armenian (hy)": "hy",
+      "Assamese (as)": "as",
+      "Azerbaijani (az)": "az",
+      "Bashkir (ba)": "ba",
+      "Basque (eu)": "eu",
+      "Belarusian (be)": "be",
+      "Bengali (bn)": "bn",
+      "Bosnian (bs)": "bs",
+      "Breton (br)": "br",
+      "Bulgarian (bg)": "bg",
+      "Cantonese (yue)": "yue",
+      "Catalan (ca)": "ca",
+      "Chinese (zh)": "zh",
+      "Croatian (hr)": "hr",
+      "Czech (cs)": "cs",
+      "Danish (da)": "da",
+      "Dutch (nl)": "nl",
+      "English (en)": "en",
+      "Estonian (et)": "et",
+      "Faroese (fo)": "fo",
+      "Finnish (fi)": "fi",
+      "French (fr)": "fr",
+      "Galician (gl)": "gl",
+      "Georgian (ka)": "ka",
+      "German (de)": "de",
+      "Greek (el)": "el",
+      "Gujarati (gu)": "gu",
+      "Haitian Creole (ht)": "ht",
+      "Hausa (ha)": "ha",
+      "Hawaiian (haw)": "haw",
+      "Hebrew (he)": "he",
+      "Hindi (hi)": "hi",
+      "Hungarian (hu)": "hu",
+      "Icelandic (is)": "is",
+      "Indonesian (id)": "id",
+      "Italian (it)": "it",
+      "Japanese (ja)": "ja",
+      "Javanese (jw)": "jw",
+      "Kannada (kn)": "kn",
+      "Kazakh (kk)": "kk",
+      "Khmer (km)": "km",
+      "Korean (ko)": "ko",
+      "Lao (lo)": "lo",
+      "Latin (la)": "la",
+      "Latvian (lv)": "lv",
+      "Lingala (ln)": "ln",
+      "Lithuanian (lt)": "lt",
+      "Luxembourgish (lb)": "lb",
+      "Macedonian (mk)": "mk",
+      "Malagasy (mg)": "mg",
+      "Malay (ms)": "ms",
+      "Malayalam (ml)": "ml",
+      "Maltese (mt)": "mt",
+      "Maori (mi)": "mi",
+      "Marathi (mr)": "mr",
+      "Mongolian (mn)": "mn",
+      "Myanmar (my)": "my",
+      "Nepali (ne)": "ne",
+      "Norwegian (no)": "no",
+      "Nynorsk (nn)": "nn",
+      "Occitan (oc)": "oc",
+      "Pashto (ps)": "ps",
+      "Persian (fa)": "fa",
+      "Polish (pl)": "pl",
+      "Portuguese (pt)": "pt",
+      "Punjabi (pa)": "pa",
+      "Romanian (ro)": "ro",
+      "Russian (ru)": "ru",
+      "Sanskrit (sa)": "sa",
+      "Serbian (sr)": "sr",
+      "Shona (sn)": "sn",
+      "Sindhi (sd)": "sd",
+      "Sinhala (si)": "si",
+      "Slovak (sk)": "sk",
+      "Slovenian (sl)": "sl",
+      "Somali (so)": "so",
+      "Spanish (es)": "es",
+      "Sundanese (su)": "su",
+      "Swahili (sw)": "sw",
+      "Swedish (sv)": "sv",
+      "Tagalog (tl)": "tl",
+      "Tajik (tg)": "tg",
+      "Tamil (ta)": "ta",
+      "Tatar (tt)": "tt",
+      "Telugu (te)": "te",
+      "Thai (th)": "th",
+      "Tibetan (bo)": "bo",
+      "Turkish (tr)": "tr",
+      "Turkmen (tk)": "tk",
+      "Ukrainian (uk)": "uk",
+      "Urdu (ur)": "ur",
+      "Uzbek (uz)": "uz",
+      "Vietnamese (vi)": "vi",
+      "Welsh (cy)": "cy",
+      "Yiddish (yi)": "yi",
+      "Yoruba (yo)": "yo"
+    },
+    "tooltip": "The language you speak. Auto-detect works but is slower and can guess wrong on short phrases. The Tiny English model only does English."
+  },
+  "strip_fillers": {
+    "type": "switch",
+    "default": true,
+    "description": "Remove um, uh, er, ah"
+  },
+  "spoken_punctuation": {
+    "type": "switch",
+    "default": false,
+    "description": "Spoken punctuation (say \"comma\", \"period\", \"new line\")"
+  },
+  "idle_unload_minutes": {
+    "type": "custom",
+    "default": 10,
+    "min": 0,
+    "max": 120,
+    "step": 1,
+    "units": "minutes",
+    "description": "Free the model's memory after",
+    "tooltip": "The model uses about 200 MB while loaded. 0 keeps it loaded (faster first word, more memory).",
+    "file": "stepper.py",
+    "widget": "Stepper"
+  },
+  "beam_size": {
+    "type": "custom",
+    "default": 5,
+    "min": 1,
+    "max": 5,
+    "step": 1,
+    "units": "",
+    "description": "Accuracy (1 = fastest, 5 = most accurate)",
+    "file": "stepper.py",
+    "widget": "Stepper"
+  },
+  "cpu_threads": {
+    "type": "custom",
+    "default": 4,
+    "min": 1,
+    "max": 8,
+    "step": 1,
+    "units": "CPU threads",
+    "description": "Use for transcribing",
+    "file": "stepper.py",
+    "widget": "Stepper"
+  },
+  "log-btn": {
+    "type": "button",
+    "description": "Open the log",
+    "callback": "openLog"
+  },
+  "config-btn": {
+    "type": "button",
+    "description": "Open config.json",
+    "callback": "openConfig"
+  },
+  "max_locked_minutes": {
+    "type": "custom",
+    "default": 10,
+    "min": 1,
+    "max": 60,
+    "step": 1,
+    "units": "minutes",
+    "description": "Stop a locked recording after",
+    "tooltip": "Double-tap the hotkey to lock recording on for long dictation; press it again to stop. This is a safety limit in case you forget.",
+    "file": "stepper.py",
+    "widget": "Stepper"
+  }
+}

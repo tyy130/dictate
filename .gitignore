@@ -4,3 +4,5 @@ __pycache__/
 dictate.log
 dictate.py.bak
 config.json
+.firecrawl/
+*.bak*

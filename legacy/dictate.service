@@ -1,0 +1,17 @@
+[Unit]
+Description=Dictate — Voice-to-Text Desktop App
+After=graphical-session.target pipewire.service pipewire-pulse.service
+PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=8
+
+[Service]
+Type=simple
+ExecStart=/home/tyler/workspace/projects/dictate/.venv/bin/python3 /home/tyler/workspace/projects/dictate/dictate.py
+Restart=on-failure
+RestartSec=2
+CPUWeight=800
+Slice=app.slice
+
+[Install]
+WantedBy=default.target

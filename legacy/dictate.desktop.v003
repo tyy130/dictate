@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dictate
+Comment=Voice-to-Text — Hold F9 to dictate
+Exec=/home/tyler/workspace/projects/dictate/.venv/bin/python3 /home/tyler/workspace/projects/dictate/dictate.py
+Icon=/home/tyler/workspace/projects/dictate/icons/mic-listening.svg
+Terminal=false
+Categories=Utility;Accessibility;Audio;
+Keywords=voice;speech;dictation;transcribe;
+StartupNotify=false

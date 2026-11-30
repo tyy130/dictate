@@ -1,0 +1,6 @@
+{
+  "uuid": "dictate@tacticdev",
+  "name": "Dictate",
+  "description": "Shows when Dictate is recording or transcribing. Click for start/stop.",
+  "max-instances": 1
+}

@@ -4,543 +4,871 @@
 #  |_   _/_\ / __|_   _|_ _/ __|   \| __\ \ / /
 #    | |/ _ \ (__  | |  | | (__| |) | _| \ V /
 #    |_/_/ \_\___| |_| |___\___|___/|___| \_/
-#                                     v0.02.0-a
+#                                        v0.4.0
 # ===============================================
-# Dictate — Voice-to-Text Desktop App
-# System tray app: hold hotkey to record, release to transcribe & type at cursor.
-# New in v0.02: audio feedback, spoken punctuation, filler stripping,
-#               configurable hotkey, real-time level meter, Wayland support.
+# Dictate: hold the hotkey, speak, release, and the words are typed at the cursor.
+#
+# v0.4.0 is a rewrite for "light but mighty":
+#   - Idle process is Xlib + stdlib only. No GTK, no tray, no global key hook,
+#     no open microphone. It sleeps in one blocking X event read.
+#   - The Whisper model loads when you press the hotkey (overlapping with you
+#     speaking) and is unloaded after `idle_unload_minutes` of no use.
+#   - Audio comes from a short-lived `pw-record` process, not PortAudio.
+#   - Fully offline: models load from the local cache only.
+#   - Waits for modifier keys to be released before typing, so text never
+#     turns into Ctrl+letter shortcuts.
+#
+# Legacy v0.03 (tray, live overlay, Space-hold mode) is kept in legacy/.
 
-import sys
+import argparse
+import fcntl
+import json
+import math
 import os
 import re
-import json
-import threading
-import subprocess
+import shutil
 import signal
-import numpy as np
-import sounddevice as sd
-from faster_whisper import WhisperModel
-from pynput import keyboard
+import struct
+import subprocess
+import sys
+import threading
+import time
+import wave
 
-import gi
-gi.require_version("Gtk", "3.0")
-gi.require_version("AppIndicator3", "0.1")
-gi.require_version("Notify", "0.7")
-from gi.repository import Gtk, AppIndicator3, GLib, Notify
+VERSION = "0.4.0"
 
-APP_ID   = "com.tacticdev.dictate"
-APP_NAME = "Dictate"
-SCRIPT_DIR  = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(SCRIPT_DIR, "config.json")
-
-ICON_IDLE       = os.path.join(SCRIPT_DIR, "icons", "mic-idle.svg")
-ICON_LISTENING  = os.path.join(SCRIPT_DIR, "icons", "mic-listening.svg")
-ICON_RECORDING  = os.path.join(SCRIPT_DIR, "icons", "mic-recording.svg")
-ICON_PROCESSING = os.path.join(SCRIPT_DIR, "icons", "mic-processing.svg")
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(APP_DIR, "config.json")
+LOG_FILE = os.path.join(APP_DIR, "dictate.log")
+CACHE_DIR = os.environ.get("DICTATE_CACHE_DIR") or os.path.join(os.path.expanduser("~/.cache"), "dictate")
+LOCK_FILE = os.path.join(CACHE_DIR, "dictate.lock")
+ICON_FILE = os.path.join(APP_DIR, "icons", "dictate.svg")
+STATE_FILE = os.path.join(CACHE_DIR, "state")   # read by the dictate@tacticdev applet
 
 SAMPLE_RATE = 16000
-CHANNELS    = 1
-DTYPE       = np.float32
-
-# Hold-to-talk threshold for bare hotkeys (e.g. plain Space).
-# Must be shorter than the OS key-repeat delay (500 ms on this system)
-# so only ONE space is typed before we intercept and backspace it.
-HOLD_THRESHOLD_MS = 400
+MIN_SECONDS = 0.35          # shorter presses are treated as accidental
+TAP_SECONDS = 0.30          # press+release faster than this counts as a tap
+DOUBLE_TAP_WINDOW = 0.40    # second tap within this locks recording on
+SILENCE_RMS = 0.004         # below this the recording is considered empty
+MAX_LOG_BYTES = 512 * 1024
 
 DEFAULT_CONFIG = {
-    "model":               "tiny",
-    "hotkey":              "space",
-    "audio_feedback":      True,
-    "spoken_punctuation":  True,
-    "strip_fillers":       True,   # only strips pure disfluencies (um/uh/er/ah/hmm)
-    "language":            "en",
+    "hotkey": "ctrl+space",
+    "model": "base",
+    "language": "en",
+    "audio_feedback": True,
+    "spoken_punctuation": False,
+    "strip_fillers": True,
+    "idle_unload_minutes": 10,
+    "max_locked_minutes": 10,
+    "preferred_mics": ["Live_Streamer_CAM"],
+    "cpu_threads": 4,
+    "beam_size": 5,
+    "llm_cleanup": False,
+    "openrouter_api_key": "",
+    "llm_model": "meta-llama/llama-3.3-70b-instruct:free",
 }
 
-# Hotkey presets — no Super+Space (conflicts with GNOME input switcher)
-HOTKEY_PRESETS = ["space", "ctrl+space", "ctrl+shift+space", "f9"]
+# hotkey preset -> (modifier names, keysym name)
+HOTKEY_PRESETS = {
+    "ctrl+space": (("ctrl",), "space"),
+    "ctrl+shift+space": (("ctrl", "shift"), "space"),
+    "f9": ((), "F9"),
+}
 
-# Spoken-punctuation map — longer phrases before shorter ones
+# Spoken-punctuation map, longer phrases before shorter ones
 SPOKEN_PUNCT = [
-    (r"\bnew paragraph\b",           "\n\n"),
-    (r"\bnew line\b",                "\n"),
-    (r"\bopen paren(?:thesis)?\b",   "("),
-    (r"\bclose paren(?:thesis)?\b",  ")"),
-    (r"\bopen quote\b",              '"'),
-    (r"\bclose quote\b",             '"'),
+    (r"\bnew paragraph\b", "\n\n"),
+    (r"\bnew line\b", "\n"),
+    (r"\bopen paren(?:thesis|theses)?\b", "__OPEN_PAREN__"),
+    (r"\bclose paren(?:thesis|theses)?\b", "__CLOSE_PAREN__"),
+    (r"\b(?:end|and) paren(?:thesis|theses)?\b", "__CLOSE_PAREN__"),
+    (r"\bparen(?:thesis|theses)?\b", "__OPEN_PAREN__"),
+    (r"\bopen quote\b", "__OPEN_QUOTE__"),
+    (r"\bclose quote\b", "__CLOSE_QUOTE__"),
+    (r"\b(?:end|and) quote\b", "__CLOSE_QUOTE__"),
+    (r"\bquote\b", "__OPEN_QUOTE__"),
     (r"\bexclamation(?: point| mark)?\b", "!"),
-    (r"\bquestion mark\b",           "?"),
-    (r"\bsemicolon\b",               ";"),
-    (r"\bellipsis\b",                "..."),
-    (r"\bcolon\b",                   ":"),
-    (r"\bfull stop\b",               "."),
-    (r"\bperiod\b",                  "."),
-    (r"\bcomma\b",                   ","),
-    (r"\bdash\b",                    "—"),
-    (r"\bhyphen\b",                  "-"),
+    (r"\bquestion mark\b", "?"),
+    (r"\bsemicolon\b", ";"),
+    (r"\bellipsis\b", "..."),
+    (r"\bcolon\b", ":"),
+    (r"\bfull stop\b", "."),
+    (r"\bperiod\b", "."),
+    (r"\bcomma\b", ","),
+    (r"\bdash\b", "—"),
+    (r"\bhyphen\b", "-"),
 ]
 
-# Only pure disfluencies — not content words like "literally" / "basically"
-FILLER_RE = re.compile(
-    r"\b(um+|uh+|hmm+|er+|ah+)\b[,\s]*",
-    re.IGNORECASE,
+# Only pure disfluencies, not content words like "literally"
+FILLER_RE = re.compile(r"\b(um+|uh+|hmm+|er+|ah+)\b[,\s]*", re.IGNORECASE)
+
+# Whisper's stock hallucinations on near-silence
+HALLUCINATIONS = {
+    "you", "thank you.", "thanks for watching!", "thank you for watching.",
+    "bye.", "you.", ".", "thank you", "so",
+}
+
+LLM_SYSTEM_PROMPT = (
+    "You fix speech-to-text transcripts. Correct misheard words, brand names and "
+    "punctuation only when clearly wrong. Never add, remove or rephrase content. "
+    "Reply with the corrected text only."
 )
 
-LEVEL_CHARS = " ▁▂▃▄▅▆▇█"
-
-IS_WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY"))
-HAS_WTYPE  = subprocess.run(["which", "wtype"], capture_output=True).returncode == 0
-
 
 # ---------------------------------------------------------------------------
-# Config helpers
+# Logging and config
 # ---------------------------------------------------------------------------
+
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    with _log_lock:
+        if sys.stderr.isatty():
+            print(line, file=sys.stderr, flush=True)
+        try:
+            if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > MAX_LOG_BYTES:
+                os.replace(LOG_FILE, LOG_FILE + ".1")
+            with open(LOG_FILE, "a") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
 
 def load_config():
     try:
         with open(CONFIG_FILE) as f:
-            return {**DEFAULT_CONFIG, **json.load(f)}
+            cfg = {**DEFAULT_CONFIG, **json.load(f)}
     except Exception:
-        return DEFAULT_CONFIG.copy()
+        cfg = DEFAULT_CONFIG.copy()
+    if cfg.get("hotkey") not in HOTKEY_PRESETS:
+        log(f"Hotkey {cfg.get('hotkey')!r} is not supported in v{VERSION}, using ctrl+space")
+        cfg["hotkey"] = "ctrl+space"
+    return cfg
 
 
-def save_config(cfg):
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(cfg, f, indent=2)
+def set_state(state):
+    """ready | recording | transcribing | off. Written atomically so the
+    panel applet's file monitor never reads a half-written value."""
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(state)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def notify(title, body):
+    if shutil.which("notify-send"):
+        subprocess.Popen(
+            ["notify-send", "-a", "Dictate", "-i", ICON_FILE, title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
 
 
 # ---------------------------------------------------------------------------
-# Text post-processing (pure — testable independently)
+# Text post-processing (pure, carried over from v0.03)
 # ---------------------------------------------------------------------------
+
+def format_spoken_punctuation(text):
+    tokens = re.findall(
+        r"__OPEN_QUOTE__|__CLOSE_QUOTE__|__OPEN_PAREN__|__CLOSE_PAREN__|[^\s]+",
+        text,
+    )
+    parts = []
+    attach_next = False
+    for token in tokens:
+        if token in ("__OPEN_QUOTE__", "__OPEN_PAREN__"):
+            if parts and parts[-1] not in (" ", "\n", "("):
+                parts.append(" ")
+            parts.append('"' if token == "__OPEN_QUOTE__" else "(")
+            attach_next = True
+            continue
+        if token in ("__CLOSE_QUOTE__", "__CLOSE_PAREN__"):
+            while parts and parts[-1] == " ":
+                parts.pop()
+            parts.append('"' if token == "__CLOSE_QUOTE__" else ")")
+            attach_next = False
+            continue
+        if parts and not attach_next and parts[-1] not in (" ", "\n", "(", '"'):
+            parts.append(" ")
+        parts.append(token)
+        attach_next = False
+
+    text = "".join(parts)
+    text = re.sub(r"\s+([,.!?;:])", r"\1", text)
+    text = re.sub(r'"\s*,\s*', ', "', text)
+    text = re.sub(r'"\s*([.?!])', r'\1"', text)
+    text = re.sub(r'([.?!])"\s*[.?!]?', r'\1"', text)
+    text = re.sub(r'\s+"\s+', ' "', text)
+    text = re.sub(r'([,;:])"\b', r'\1 "', text)
+    text = re.sub(r"\s{2,}", " ", text)
+    return text
+
 
 def post_process(text, cfg):
     if not text:
         return text
-
     if cfg.get("spoken_punctuation"):
         for pattern, replacement in SPOKEN_PUNCT:
             text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
-        # Attach punctuation to preceding word
         text = re.sub(r"\s+([,.!?;:])", r"\1", text)
-        # Remove stray spaces immediately inside quotes
-        text = re.sub(r'"\s+', '"', text)
-        text = re.sub(r'\s+"', '"', text)
-
+        text = format_spoken_punctuation(text)
     if cfg.get("strip_fillers"):
         text = FILLER_RE.sub("", text)
-
-    # Collapse runs of spaces/tabs; preserve deliberate newlines
     text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"[ \t]+\n", "\n", text)   # no trailing space before newline
-    text = re.sub(r"\n[ \t]+", "\n", text)   # no leading space after newline
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n[ \t]+", "\n", text)
     text = text.strip(" \t")
+    for i, c in enumerate(text):
+        if c.isalpha():
+            text = text[:i] + c.upper() + text[i + 1:]
+            break
+    return text
 
-    # Capitalize first alphabetic character (skip leading punctuation/whitespace)
-    def _cap_first(t):
-        for i, c in enumerate(t):
-            if c.isalpha():
-                return t[:i] + c.upper() + t[i + 1:]
-        return t
 
-    text = _cap_first(text)
-
+def llm_cleanup(text, cfg):
+    """Optional cloud fix-up. Off by default: in v0.03 it returned the text
+    unchanged on every logged call while adding a network round trip."""
+    if not text or not cfg.get("llm_cleanup"):
+        return text
+    key = (os.environ.get("OPENROUTER_API_KEY") or cfg.get("openrouter_api_key") or "").strip()
+    if not key:
+        return text
+    import urllib.request
+    body = json.dumps({
+        "model": cfg.get("llm_model"),
+        "temperature": 0,
+        "max_tokens": 1024,
+        "messages": [
+            {"role": "system", "content": LLM_SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ],
+    }).encode()
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions", data=body,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resp:
+            out = json.load(resp)["choices"][0]["message"]["content"].strip()
+        if out and len(out) <= 2 * len(text) + 80:
+            return out
+    except Exception as exc:
+        log(f"LLM cleanup skipped: {exc}")
     return text
 
 
 # ---------------------------------------------------------------------------
-# App
+# Speech-to-text engine: lazy load, idle unload
 # ---------------------------------------------------------------------------
 
-class DictateApp:
-    def __init__(self):
-        self.cfg  = load_config()
-        self.model = None
-        self.hotkey_active = False
-        self.is_recording  = False
-        self.audio_buffer  = []
-        self.audio_levels  = []
-        self.stream        = None
-        self.lock          = threading.Lock()
-        self.running       = True
-        self._key_listener = None
-        self._mods_held    = set()
-        self._space_held   = False   # tracks bare-key hold to ignore OS key-repeat
+class Engine:
+    """Loads Whisper and transcribes. Used inside the worker process (and by
+    --file test mode), never inside the idle daemon."""
 
-        # Cache parsed hotkey so we don't re-parse on every keypress
-        self._hotkey_key      = None
-        self._hotkey_mod_sets = []
-        self._update_hotkey_cache()
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._model = None
 
-        self.use_wtype = IS_WAYLAND and HAS_WTYPE
+    def get(self):
+        if self._model is None:
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            from faster_whisper import WhisperModel
+            started = time.monotonic()
+            self._model = WhisperModel(
+                self.cfg["model"],
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=int(self.cfg.get("cpu_threads") or 4),
+                local_files_only=True,
+            )
+            log(f"Model {self.cfg['model']} loaded in {time.monotonic() - started:.1f}s")
+        return self._model
 
-        self.indicator = AppIndicator3.Indicator.new(
-            APP_ID,
-            ICON_IDLE,
-            AppIndicator3.IndicatorCategory.APPLICATION_STATUS,
-        )
-        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
-        self.indicator.set_title(APP_NAME)
-
-        Notify.init(APP_NAME)
-        self._build_menu()
-
-    # -- Menu --
-
-    def _build_menu(self):
-        self.menu = Gtk.Menu()
-
-        self.status_item = Gtk.MenuItem(label="Loading model...")
-        self.status_item.set_sensitive(False)
-        self.menu.append(self.status_item)
-
-        self.menu.append(Gtk.SeparatorMenuItem())
-
-        # Hotkey submenu
-        hotkey_item = Gtk.MenuItem(label="Hotkey")
-        hotkey_sub  = Gtk.Menu()
-        group = []
-        for hk in HOTKEY_PRESETS:
-            rb = Gtk.RadioMenuItem.new_with_label(group, self._hotkey_label(hk))
-            group = rb.get_group()
-            rb.set_active(hk == self.cfg["hotkey"])
-            rb.connect("toggled", self._on_hotkey_changed, hk)
-            hotkey_sub.append(rb)
-        hotkey_item.set_submenu(hotkey_sub)
-        self.menu.append(hotkey_item)
-
-        self.menu.append(Gtk.SeparatorMenuItem())
-
-        self._audio_feedback_item = Gtk.CheckMenuItem(label="Audio Feedback (beeps)")
-        self._audio_feedback_item.set_active(self.cfg.get("audio_feedback", True))
-        self._audio_feedback_item.connect("toggled", self._on_toggle, "audio_feedback")
-        self.menu.append(self._audio_feedback_item)
-
-        self._punct_item = Gtk.CheckMenuItem(label='Spoken Punctuation ("comma", "period"…)')
-        self._punct_item.set_active(self.cfg.get("spoken_punctuation", True))
-        self._punct_item.connect("toggled", self._on_toggle, "spoken_punctuation")
-        self.menu.append(self._punct_item)
-
-        self._fillers_item = Gtk.CheckMenuItem(label='Strip Filler Words ("um", "uh"…)')
-        self._fillers_item.set_active(self.cfg.get("strip_fillers", True))
-        self._fillers_item.connect("toggled", self._on_toggle, "strip_fillers")
-        self.menu.append(self._fillers_item)
-
-        self.menu.append(Gtk.SeparatorMenuItem())
-
-        item_quit = Gtk.MenuItem(label="Quit Dictate")
-        item_quit.connect("activate", self._on_quit)
-        self.menu.append(item_quit)
-
-        self.menu.show_all()
-        self.indicator.set_menu(self.menu)
-
-    @staticmethod
-    def _hotkey_label(hk):
-        parts = hk.split("+")
-        return " + ".join(p.upper() if len(p) <= 2 else p.title() for p in parts)
-
-    def _on_toggle(self, widget, key):
-        self.cfg[key] = widget.get_active()
-        save_config(self.cfg)
-
-    def _on_hotkey_changed(self, widget, hotkey):
-        if not widget.get_active():
-            return
-        self.cfg["hotkey"] = hotkey
-        save_config(self.cfg)
-        self._update_hotkey_cache()
-        self._restart_key_listener()
-        self._set_status(
-            f"🟢 Ready — Hold {self._hotkey_label(hotkey)} to dictate",
-            ICON_LISTENING,
-        )
-
-    # -- Status helpers --
-
-    def _set_status(self, text, icon=None):
-        def _update():
-            self.status_item.set_label(text)
-            if icon:
-                self.indicator.set_icon_full(icon, text)
-        GLib.idle_add(_update)
-
-    def _notify(self, title, body, icon="audio-input-microphone"):
-        def _send():
-            n = Notify.Notification.new(title, body, icon)
-            n.set_timeout(2000)
-            n.show()
-        GLib.idle_add(_send)
-
-    def _on_quit(self, _widget):
-        self.running = False
-        if self.is_recording and self.stream:
-            self.stream.stop()
-            self.stream.close()
-        if self._key_listener:
-            self._key_listener.stop()
-        Notify.uninit()
-        Gtk.main_quit()
-
-    # -- Audio feedback --
-
-    def _beep(self, freq=880, duration=0.08, volume=0.25):
-        if not self.cfg.get("audio_feedback"):
-            return
-        def _play():
-            t   = np.linspace(0, duration, int(SAMPLE_RATE * duration), endpoint=False)
-            env = np.ones_like(t)
-            ramp = int(0.01 * SAMPLE_RATE)
-            env[:ramp]  = np.linspace(0, 1, ramp)
-            env[-ramp:] = np.linspace(1, 0, ramp)
-            tone = (volume * np.sin(2 * np.pi * freq * t) * env).astype(np.float32)
-            sd.play(tone, SAMPLE_RATE)
-            sd.wait()
-        threading.Thread(target=_play, daemon=True).start()
-
-    # -- Level meter --
-
-    def _audio_callback(self, indata, frames, time_info, status):
-        if status:
-            print(f"Audio warning: {status}", file=sys.stderr)
-        chunk = indata.copy()
-        self.audio_buffer.append(chunk)
-        rms = float(np.sqrt(np.mean(chunk ** 2)))
-        self.audio_levels.append(rms)
-        if len(self.audio_levels) > 5:
-            self.audio_levels.pop(0)
-
-    def _update_level_label(self):
-        if not self.is_recording:
-            GLib.idle_add(lambda: self.indicator.set_label("", APP_NAME))
-            return False  # unschedule
-
-        if self.audio_levels:
-            rms   = float(np.mean(self.audio_levels))
-            level = min(int(rms * 80), len(LEVEL_CHARS) - 1)
-            label = LEVEL_CHARS[level] * 3
-        else:
-            label = "   "
-
-        GLib.idle_add(lambda: self.indicator.set_label(label, APP_NAME))
-        return True  # keep running
-
-    # -- Recording --
-
-    def _start_recording(self):
-        self.audio_buffer = []
-        self.audio_levels = []
-        # Beep BEFORE opening the stream so the mic doesn't record it
-        self._beep(freq=880, duration=0.08)
-        self.stream = sd.InputStream(
-            samplerate=SAMPLE_RATE,
-            channels=CHANNELS,
-            dtype=DTYPE,
-            callback=self._audio_callback,
-        )
-        self.stream.start()
-        self.is_recording = True
-        self._set_status("🔴 Recording...", ICON_RECORDING)
-        GLib.timeout_add(100, self._update_level_label)
-
-    def _stop_recording(self):
-        if self.stream:
-            self.stream.stop()
-            self.stream.close()
-            self.stream = None
-        self.is_recording = False
-        GLib.idle_add(lambda: self.indicator.set_label("", APP_NAME))
-        self._beep(freq=440, duration=0.12)  # lower tone = stopped
-
-        if not self.audio_buffer:
-            return None
-
-        return np.concatenate(self.audio_buffer, axis=0).flatten()
-
-    # -- Transcription --
-
-    def _transcribe(self, audio):
-        if audio is None or len(audio) < SAMPLE_RATE * 0.3:
-            return ""
-
-        self._set_status("📝 Transcribing...", ICON_PROCESSING)
-        segments, _ = self.model.transcribe(
-            audio.astype(np.float32),
-            language=self.cfg.get("language", "en"),
-            beam_size=1,
+    def transcribe(self, pcm_bytes):
+        import numpy as np
+        audio = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if audio.size < SAMPLE_RATE * MIN_SECONDS:
+            return "", "too short"
+        rms = float(np.sqrt(np.mean(audio ** 2)))
+        if rms < SILENCE_RMS:
+            return "", f"silence (rms={rms:.4f})"
+        peak = float(np.max(np.abs(audio)))
+        if peak > 0:
+            audio = audio * min(0.9 / peak, 8.0)   # normalise quiet mics
+        segments, _info = self.get().transcribe(
+            audio,
+            language=self.cfg.get("language") or None,
+            beam_size=int(self.cfg.get("beam_size") or 5),
             vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
+            condition_on_previous_text=False,
+            without_timestamps=True,
         )
-        raw = " ".join(seg.text.strip() for seg in segments)
-        return post_process(raw, self.cfg)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        if text.lower() in HALLUCINATIONS:
+            return "", f"dropped likely hallucination {text!r}"
+        return text, f"{audio.size / SAMPLE_RATE:.1f}s rms={rms:.4f} peak={peak:.2f}"
 
-    # -- Text output (X11 + Wayland) --
 
-    def _type_at_cursor(self, text):
-        if not text:
+def worker_main(cfg):
+    """`dictate.py --worker`: load the model, then answer requests on stdio.
+    Request: 4-byte little-endian length + raw s16 PCM. Reply: one JSON line.
+    Exits when stdin closes, which returns all of its memory to the system."""
+    engine = Engine(cfg)
+    out = sys.stdout
+    try:
+        engine.get()
+        out.write(json.dumps({"ready": True}) + "\n")
+    except Exception as exc:
+        out.write(json.dumps({"error": f"model load failed: {exc}"}) + "\n")
+        out.flush()
+        return
+    out.flush()
+    inp = sys.stdin.buffer
+    while True:
+        header = inp.read(4)
+        if len(header) < 4:
             return
+        (size,) = struct.unpack("<I", header)
+        pcm = inp.read(size)
         try:
-            if self.use_wtype:
-                subprocess.run(["wtype", text], check=True, timeout=10)
-            else:
-                subprocess.run(
-                    ["xdotool", "type", "--clearmodifiers", "--delay", "8", text],
-                    check=True,
-                    timeout=10,
-                )
-        except Exception as e:
-            self._notify("Dictate Error", f"Could not type text: {e}")
+            text, why = engine.transcribe(pcm)
+            out.write(json.dumps({"text": text, "why": why}) + "\n")
+        except Exception as exc:
+            out.write(json.dumps({"error": repr(exc)}) + "\n")
+        out.flush()
 
-    def _process_recording(self):
-        audio = self._stop_recording()
-        text  = self._transcribe(audio)
-        if text:
-            self._type_at_cursor(text)
-            self._notify("Dictate", f'"{text}"')
-        hk = self._hotkey_label(self.cfg["hotkey"])
-        self._set_status(f"🟢 Ready — Hold {hk} to dictate", ICON_LISTENING)
 
-    # -- Hotkey parsing / detection --
+class WorkerClient:
+    """Daemon side: starts the worker on demand, stops it after idle time."""
 
-    def _parse_hotkey(self, hk_str):
-        parts    = hk_str.lower().split("+")
-        key_name = parts[-1]
-        mod_names = set(parts[:-1])
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._proc = None
+        self._ready = None
+        self._lock = threading.Lock()
+        self._timer = None
 
-        key_map = {
-            "space": keyboard.Key.space,
-            "f9":    keyboard.Key.f9,
-            "f10":   keyboard.Key.f10,
-            "f11":   keyboard.Key.f11,
-            "f12":   keyboard.Key.f12,
-        }
-        mod_map = {
-            "ctrl":  {keyboard.Key.ctrl_l, keyboard.Key.ctrl_r},
-            "shift": {keyboard.Key.shift_l, keyboard.Key.shift_r},
-            "alt":   {keyboard.Key.alt_l, keyboard.Key.alt_r},
-        }
+    def preload(self):
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+            if self._proc and self._proc.poll() is None:
+                return
+            self._proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "--worker"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env={**os.environ, "HF_HUB_OFFLINE": "1"},
+            )
+            self._ready = None
 
-        pynput_key      = key_map.get(key_name)
-        required_mods   = [mod_map[m] for m in mod_names if m in mod_map]
-        return pynput_key, required_mods
+    def transcribe(self, pcm):
+        self.preload()
+        with self._lock:
+            proc = self._proc
+            try:
+                if self._ready is None:
+                    msg = json.loads(proc.stdout.readline() or '{"error": "worker exited"}')
+                    if "error" in msg:
+                        raise RuntimeError(msg["error"])
+                    self._ready = True
+                proc.stdin.write(struct.pack("<I", len(pcm)) + pcm)
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("worker exited unexpectedly")
+                msg = json.loads(line)
+            except Exception:
+                # Never reuse a worker whose pipe may be out of step
+                self._proc = None
+                if proc.poll() is None:
+                    proc.kill()
+                raise
+        self._arm_idle_timer()
+        if "error" in msg:
+            raise RuntimeError(msg["error"])
+        return msg["text"], msg["why"]
 
-    def _update_hotkey_cache(self):
-        self._hotkey_key, self._hotkey_mod_sets = self._parse_hotkey(self.cfg["hotkey"])
-
-    def _mods_satisfied(self):
-        return all(
-            any(mk in self._mods_held for mk in mod_set)
-            for mod_set in self._hotkey_mod_sets
-        )
-
-    # -- Keyboard listener --
-
-    _ALL_MODS = {
-        keyboard.Key.ctrl_l, keyboard.Key.ctrl_r,
-        keyboard.Key.shift_l, keyboard.Key.shift_r,
-        keyboard.Key.alt_l, keyboard.Key.alt_r,
-        keyboard.Key.cmd, keyboard.Key.cmd_l, keyboard.Key.cmd_r,
-    }
-
-    def _hotkey_needs_hold_threshold(self):
-        """True when the hotkey is a bare key with no modifiers (e.g. plain Space).
-        For bare keys, we wait HOLD_THRESHOLD_MS before recording starts so that
-        quick taps pass through as normal keypresses without triggering dictation.
-        """
-        return not self._hotkey_mod_sets
-
-    def _on_press(self, key):
-        if not self.running:
-            return False
-
-        if key in self._ALL_MODS:
-            self._mods_held.add(key)
+    def _arm_idle_timer(self):
+        minutes = float(self.cfg.get("idle_unload_minutes") or 0)
+        if minutes <= 0:
             return
+        if self._timer:
+            self._timer.cancel()
+        self._timer = threading.Timer(minutes * 60, self.stop)
+        self._timer.daemon = True
+        self._timer.start()
 
-        if key == self._hotkey_key and self._mods_satisfied():
-            if self._hotkey_needs_hold_threshold():
-                # Bare-key mode: ignore OS key-repeat, start a hold timer
-                if not self._space_held:
-                    self._space_held = True
-                    GLib.timeout_add(HOLD_THRESHOLD_MS, self._check_hold)
-            else:
-                # Modifier-combo mode: start recording immediately on press
-                with self.lock:
-                    if not self.hotkey_active and not self.is_recording:
-                        self.hotkey_active = True
-                        self._start_recording()
+    def stop(self):
+        with self._lock:
+            proc, self._proc = self._proc, None
+        if proc and proc.poll() is None:
+            try:
+                proc.stdin.close()
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            log("Model worker stopped after idle time, memory released")
 
-    def _check_hold(self):
-        """Fires HOLD_THRESHOLD_MS after bare hotkey was pressed.
-        If the key is still held, begin recording and undo the single space typed.
-        """
-        if self._space_held and not self.hotkey_active and not self.is_recording:
-            with self.lock:
-                if not self.hotkey_active and not self.is_recording:
-                    self.hotkey_active = True
-                    self._start_recording()
-                    # Erase the one space that was typed on initial press
-                    GLib.idle_add(self._undo_typed_space)
-        return False  # don't repeat the timeout
 
-    def _undo_typed_space(self):
+# ---------------------------------------------------------------------------
+# Audio: pw-record while the key is held, pre-rendered chimes
+# ---------------------------------------------------------------------------
+
+def pick_mic(preferred):
+    """First available input whose name contains one of `preferred`
+    (case-insensitive), else None for the system default. Checked on every
+    press, so plugging the cam in or out just works."""
+    if not preferred:
+        return None
+    try:
+        out = subprocess.run(["pactl", "list", "short", "sources"],
+                             capture_output=True, text=True, timeout=2).stdout
+    except Exception:
+        return None
+    names = [line.split("\t")[1] for line in out.splitlines()
+             if "\t" in line and ".monitor" not in line.split("\t")[1]]
+    for want in preferred:
+        for name in names:
+            if want.lower() in name.lower():
+                return name
+    return None
+
+
+def quick_empty_check(pcm):
+    """Cheap pre-check in the daemon (stdlib only). Returns a reason string if
+    the recording is too short or silent to be worth transcribing, else ''."""
+    import array
+    samples = array.array("h", pcm)
+    if len(samples) < SAMPLE_RATE * MIN_SECONDS:
+        return "too short"
+    step = 4   # every 4th sample is plenty for a loudness estimate
+    acc = sum(x * x for x in samples[::step])
+    rms = math.sqrt(acc / max(1, len(samples[::step]))) / 32768
+    if rms < SILENCE_RMS:
+        return f"silence (rms={rms:.4f})"
+    return ""
+
+
+class Recorder:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self._proc = None
+        self._chunks = []
+        self._reader = None
+
+    def start(self):
+        mic = pick_mic(self.cfg.get("preferred_mics") or [])
+        if shutil.which("pw-record"):
+            cmd = ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1",
+                   "--format", "s16", "--latency", "20ms"]
+            cmd += (["--target", mic] if mic else []) + ["-"]
+        else:
+            cmd = ["parecord", "--raw", f"--rate={SAMPLE_RATE}", "--channels=1",
+                   "--format=s16le", "--latency-msec=20"]
+            cmd += [f"--device={mic}"] if mic else []
+        self.mic = mic or "default"
+        self._chunks = []
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._reader = threading.Thread(target=self._read, daemon=True, name="mic")
+        self._reader.start()
+
+    def _read(self):
+        stream = self._proc.stdout
+        while True:
+            chunk = stream.read(3200)
+            if not chunk:
+                break
+            self._chunks.append(chunk)
+
+    def stop(self):
+        if not self._proc:
+            return b""
+        time.sleep(0.12)   # keep the tail of the last word
+        self._proc.send_signal(signal.SIGINT)
         try:
-            subprocess.run(["xdotool", "key", "BackSpace"], timeout=2, check=False)
-        except Exception:
-            pass
+            self._proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            self._proc.wait()
+        self._reader.join(timeout=1.0)
+        self._proc = None
+        data = b"".join(self._chunks)
+        return data[: len(data) - (len(data) % 2)]
 
-    def _on_release(self, key):
-        if not self.running:
-            return False
 
-        if key in self._ALL_MODS:
-            self._mods_held.discard(key)
-            if self.hotkey_active and self.is_recording:
-                self.hotkey_active = False
-                threading.Thread(target=self._process_recording, daemon=True).start()
+def _render_chime(path, notes, volume):
+    """Soft mallet tones (think tiny marimba): a sine fundamental plus faint
+    overtones that die away quickly, a natural exponential ring-out and a
+    touch of room echo. notes = [(Hz, start seconds), ...]; peak = volume."""
+    rate = 44100
+    ring = 0.16                      # seconds each note rings
+    total = max(t for _, t in notes) + ring + 0.06
+    buf = [0.0] * int(rate * total)
+    partials = ((1.0, 1.0, 1.0), (2.0, 0.22, 2.2), (4.0, 0.06, 4.0))  # (ratio, level, decay speed)
+    attack = int(rate * 0.004)
+    for freq, start in notes:
+        off = int(rate * start)
+        for i in range(int(rate * ring)):
+            t = i / rate
+            a = 0.5 - 0.5 * math.cos(math.pi * i / attack) if i < attack else 1.0
+            v = 0.0
+            for ratio, level, speed in partials:
+                v += level * math.exp(-t * speed / (ring / 5)) * math.sin(2 * math.pi * freq * ratio * t)
+            buf[off + i] += a * v
+    # light early reflections for a little air
+    out = buf[:]
+    for delay, gain in ((0.019, 0.18), (0.031, 0.12), (0.047, 0.07)):
+        d = int(rate * delay)
+        for i in range(d, len(buf)):
+            out[i] += gain * buf[i - d]
+    peak = max(abs(x) for x in out) or 1.0
+    frames = b"".join(struct.pack("<h", int(volume * x / peak * 32767)) for x in out)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(frames)
+
+
+# name -> (notes as (Hz, start s), peak volume). Start = rising fourth (E6->A6),
+# stop = the same falling, nothing heard = two identical low Cs.
+# Bump CHIME_VERSION after editing so the cached WAVs are re-rendered.
+CHIME_VERSION = 7
+CHIMES = {
+    "up": ([(1318.5, 0.0), (1760.0, 0.075)], 0.03),
+    "down": ([(1760.0, 0.0), (1318.5, 0.075)], 0.03),
+    "empty": ([(523.25, 0.0), (523.25, 0.085)], 0.024),
+    "lock": ([(2217.5, 0.0)], 0.022),
+}
+
+
+def chime(name, cfg):
+    if not cfg.get("audio_feedback"):
+        return
+    path = os.path.join(CACHE_DIR, f"chime-v{CHIME_VERSION}-{name}.wav")
+    if not os.path.exists(path):
+        _render_chime(path, *CHIMES[name])
+    player = shutil.which("pw-play") or shutil.which("paplay")
+    if player:
+        subprocess.Popen([player, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------------------------------------------------------------------------
+# Typing at the cursor (X11 via xdotool; Wayland via wtype/ydotool)
+# ---------------------------------------------------------------------------
+
+def type_text(text, display=None):
+    if not text:
+        return
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wtype"):
+        subprocess.run(["wtype", text], check=False, timeout=15)
+        return
+    if display is not None:
+        _wait_modifiers_released(display)
+    for i, line in enumerate(text.split("\n")):
+        if i:
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=False, timeout=5)
+        if line:
+            subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "6", "--", line],
+                           check=False, timeout=30)
+
+
+def _wait_modifiers_released(display, timeout=1.0):
+    from Xlib import XK
+    names = ("Control_L", "Control_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R", "Super_L", "Super_R")
+    codes = [display.keysym_to_keycode(XK.string_to_keysym(n)) for n in names]
+    codes = [c for c in codes if c]
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        keymap = display.query_keymap()
+        if not any(keymap[c // 8] & (1 << (c % 8)) for c in codes):
             return
+        time.sleep(0.02)
 
-        if key == self._hotkey_key:
-            self._space_held = False
-            with self.lock:
-                if self.hotkey_active and self.is_recording:
-                    self.hotkey_active = False
-                    threading.Thread(target=self._process_recording, daemon=True).start()
 
-    def _restart_key_listener(self):
-        if self._key_listener:
-            self._key_listener.stop()
-        self._mods_held.clear()
-        self._space_held = False
-        self._key_listener = keyboard.Listener(
-            on_press=self._on_press,
-            on_release=self._on_release,
-            suppress=False,
-        )
-        self._key_listener.start()
+# ---------------------------------------------------------------------------
+# The daemon
+# ---------------------------------------------------------------------------
 
-    # -- Startup --
+class Dictate:
+    def __init__(self, cfg):
+        from Xlib import X, XK, display as xdisplay
+        self.X = X
+        self.cfg = cfg
+        self.engine = WorkerClient(cfg)
+        self.recorder = Recorder(cfg)
+        self.display = xdisplay.Display()          # event thread only
+        self.type_display = xdisplay.Display()     # worker thread only
+        self.root = self.display.screen().root
+        mods, keysym = HOTKEY_PRESETS[cfg["hotkey"]]
+        self.keycode = self.display.keysym_to_keycode(XK.string_to_keysym(keysym))
+        mask = 0
+        for m in mods:
+            mask |= {"ctrl": X.ControlMask, "shift": X.ShiftMask, "alt": X.Mod1Mask}[m]
+        self.mask = mask
+        self.recording = False
+        self.locked = False
+        self.lock_deadline = 0.0
+        self._started_at = 0.0
+        self.busy = threading.Lock()   # one transcription at a time
 
-    def _load_model_async(self):
-        self._set_status("⏳ Loading model...", ICON_IDLE)
-        self.model = WhisperModel(
-            self.cfg.get("model", "tiny"),
-            device="cpu",
-            compute_type="int8",
-        )
-        hk = self._hotkey_label(self.cfg["hotkey"])
-        self._set_status(f"🟢 Ready — Hold {hk} to dictate", ICON_LISTENING)
-        self._notify("Dictate", f"Ready! Hold {hk} to dictate.")
-        self._restart_key_listener()
+    def grab(self):
+        from Xlib import error as xerror
+        X = self.X
+        catch = xerror.CatchError(xerror.BadAccess)
+        # Also grab with NumLock (Mod2) and CapsLock (Lock) on, or the key dies
+        for extra in (0, X.Mod2Mask, X.LockMask, X.Mod2Mask | X.LockMask):
+            self.root.grab_key(self.keycode, self.mask | extra, True,
+                               X.GrabModeAsync, X.GrabModeAsync, onerror=catch)
+        self.display.sync()
+        if catch.get_error():
+            raise RuntimeError(f"{self.cfg['hotkey']} is already taken by another app "
+                               "(change 'hotkey' in config.json)")
 
     def run(self):
-        signal.signal(signal.SIGTERM, lambda *_: self._on_quit(None))
-        signal.signal(signal.SIGINT,  lambda *_: self._on_quit(None))
-        threading.Thread(target=self._load_model_async, daemon=True).start()
-        Gtk.main()
+        X = self.X
+        self.grab()
+        set_state("ready")
+        log(f"Dictate v{VERSION} ready: hold {self.cfg['hotkey']} to dictate "
+            f"(model {self.cfg['model']}, loads on first use)")
+        pending = None
+        mode = "idle"            # idle | hold | locked
+        pressed_at = 0.0
+        ignore_release = False   # swallow the release of the press that locked/stopped
+        while True:
+            if pending:
+                ev, pending = pending, None
+            else:
+                timeout = None
+                if mode == "locked":
+                    timeout = max(0.0, self.lock_deadline - time.monotonic())
+                ev = self._next_event(timeout)
+                if ev is None:   # locked recording hit its time cap
+                    log("Locked recording reached its time limit, stopping")
+                    mode = "idle"
+                    self._stop()
+                    continue
+            press = ev.type == X.KeyPress and ev.detail == self.keycode
+            release = ev.type == X.KeyRelease and ev.detail == self.keycode
+            if release:
+                repeat, nxt = self._peek_autorepeat(ev)
+                if repeat:
+                    if mode == "idle":
+                        # Not holding anything, so this "repeat" is really a fresh
+                        # press: when X switches keyboard maps (xremap's virtual
+                        # keyboard, XTest), a stray Release arrives just before the
+                        # Press with the same timestamp. Handle the press.
+                        pending = nxt
+                    continue
+                pending = nxt
+            if mode == "idle" and press:
+                self._start()
+                if self.recording:
+                    mode, pressed_at = "hold", time.monotonic()
+            elif mode == "hold" and release:
+                if time.monotonic() - pressed_at < TAP_SECONDS:
+                    # a quick tap: is a second tap coming (double-tap = lock)?
+                    nxt = self._next_event(DOUBLE_TAP_WINDOW)
+                    if nxt is not None and nxt.type == X.KeyRelease and nxt.detail == self.keycode:
+                        nxt = self._next_event(0.05)   # stray Release before the 2nd press
+                    if nxt is not None and nxt.type == X.KeyPress and nxt.detail == self.keycode:
+                        mode, ignore_release = "locked", True
+                        self._lock()
+                        continue
+                    pending = nxt
+                    mode = "idle"
+                    self._stop(discard=True)   # lone quick tap: accidental
+                    continue
+                mode = "idle"
+                self._stop()
+            elif mode == "locked" and press:
+                mode, ignore_release = "idle", True
+                self._stop()
+            elif release and ignore_release:
+                ignore_release = False
+
+    def _next_event(self, timeout):
+        """Next X event, or None if `timeout` seconds pass first (None = wait forever)."""
+        if timeout is None or self.display.pending_events():
+            return self.display.next_event()
+        import select
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            ready, _, _ = select.select([self.display.fileno()], [], [], left)
+            if ready and self.display.pending_events():
+                return self.display.next_event()
+
+    def _lock(self):
+        minutes = float(self.cfg.get("max_locked_minutes") or 10)
+        self.lock_deadline = time.monotonic() + minutes * 60
+        # let the start ticks finish, then a third, higher tick confirms the lock
+        delay = max(0.0, 0.17 - (time.monotonic() - self._started_at))
+        threading.Timer(delay, chime, args=("lock", self.cfg)).start()
+        self.locked = True
+        set_state("locked")
+        log(f"Recording locked on (press {self.cfg['hotkey']} again to stop, max {minutes:g} min)")
+
+    def _peek_autorepeat(self, release):
+        """Held keys send Release+Press pairs with the same timestamp. Returns
+        (is_repeat, event_to_handle_next). Only hotkey events reach us (grab)."""
+        self.display.sync()
+        time.sleep(0.004)
+        if self.display.pending_events():
+            nxt = self.display.next_event()
+            if nxt.type == self.X.KeyPress and nxt.detail == release.detail and nxt.time == release.time:
+                return True, nxt
+            return False, nxt
+        return False, None
+
+    def _start(self):
+        self.recording = True
+        self.engine.preload()
+        try:
+            self.recorder.start()
+        except Exception as exc:
+            self.recording = False
+            set_state("ready")
+            log(f"Mic error: {exc}")
+            notify("Dictate", f"Could not open the microphone: {exc}")
+            return
+        chime("up", self.cfg)
+        self._started_at = time.monotonic()
+        set_state("recording")
+        log(f"Recording from {self.recorder.mic}")
+
+    def _stop(self, discard=False):
+        self.recording = False
+        self.locked = False
+        pcm = self.recorder.stop()
+        empty = "single tap" if discard else quick_empty_check(pcm)
+        if empty:
+            # Nothing to transcribe: play only the "nothing heard" tone
+            chime("empty", self.cfg)
+            set_state("ready")
+            log(f"Skipped: {empty}")
+            return
+        chime("down", self.cfg)
+        self._stop_chime_at = time.monotonic()
+        set_state("transcribing")
+        threading.Thread(target=self._process, args=(pcm,), daemon=True, name="transcribe").start()
+
+    def _process(self, pcm):
+        try:
+            self._process_inner(pcm)
+        finally:
+            set_state("locked" if self.locked else "recording" if self.recording else "ready")
+
+    def _process_inner(self, pcm):
+        with self.busy:
+            started = time.monotonic()
+            try:
+                raw, why = self.engine.transcribe(pcm)
+            except Exception as exc:
+                log(f"Transcribe failed: {exc!r}")
+                notify("Dictate", f"Transcription failed: {exc}")
+                return
+            text = llm_cleanup(post_process(raw, self.cfg), self.cfg)
+            log(f"Transcribed in {time.monotonic() - started:.2f}s ({why}): {len(text)} chars")
+            if not text:
+                # don't overlap the stop tone still ringing
+                wait = 0.35 - (time.monotonic() - getattr(self, "_stop_chime_at", 0))
+                if wait > 0:
+                    time.sleep(wait)
+                chime("empty", self.cfg)
+                return
+            if text[-1] in ".!?":
+                text += " "
+            try:
+                type_text(text, self.type_display)
+            except Exception as exc:
+                log(f"Typing failed: {exc!r}")
+                notify("Dictate", f"Could not type the text: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def single_instance():
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    fh = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("Dictate is already running.", file=sys.stderr)
+        sys.exit(1)
+    return fh
+
+
+def transcribe_file(path, cfg):
+    """Test mode: transcribe a WAV and print the text instead of typing it."""
+    with wave.open(path, "rb") as w:
+        if w.getsampwidth() != 2:
+            sys.exit("WAV must be 16-bit PCM")
+        rate, channels = w.getframerate(), w.getnchannels()
+        data = w.readframes(w.getnframes())
+    import numpy as np
+    audio = np.frombuffer(data, dtype=np.int16)
+    if channels > 1:
+        audio = audio.reshape(-1, channels).mean(axis=1).astype(np.int16)
+    if rate != SAMPLE_RATE:
+        idx = np.linspace(0, len(audio) - 1, int(len(audio) * SAMPLE_RATE / rate))
+        audio = np.interp(idx, np.arange(len(audio)), audio).astype(np.int16)
+    engine = Engine(cfg)
+    t0 = time.monotonic()
+    engine.get()
+    t1 = time.monotonic()
+    raw, why = engine.transcribe(audio.tobytes())
+    t2 = time.monotonic()
+    print(post_process(raw, cfg))
+    print(f"[load {t1 - t0:.2f}s, transcribe {t2 - t1:.2f}s, {why}]", file=sys.stderr)
 
 
 def main():
-    app = DictateApp()
-    app.run()
+    parser = argparse.ArgumentParser(description="Hold a hotkey, speak, release: text is typed at the cursor.")
+    parser.add_argument("--file", help="transcribe a 16-bit WAV and print it (test mode, types nothing)")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--version", action="version", version=f"dictate {VERSION}")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    if args.worker:
+        worker_main(cfg)
+        return
+    if args.file:
+        transcribe_file(args.file, cfg)
+        return
+
+    _lock = single_instance()  # noqa: F841 (held for process lifetime)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # At login the service can start before the X session is reachable; wait.
+    from Xlib import display as xdisplay
+    for _ in range(60):
+        try:
+            xdisplay.Display().close()
+            break
+        except Exception:
+            time.sleep(1)
+    try:
+        Dictate(cfg).run()
+    except KeyboardInterrupt:
+        pass
+    except Exception as exc:
+        log(f"Fatal: {exc!r}")
+        notify("Dictate stopped", str(exc))
+        raise
+    finally:
+        set_state("off")
 
 
 if __name__ == "__main__":
