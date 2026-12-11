@@ -571,12 +571,63 @@ def type_text(text, display=None):
         return
     if display is not None:
         _wait_modifiers_released(display)
+    # Paste instead of typing: xdotool's per-key events can arrive out of order
+    # in some apps (terminals, Electron), scrambling the text.
+    if shutil.which("xclip") and _paste_text(text):
+        return
     for i, line in enumerate(text.split("\n")):
         if i:
             subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=False, timeout=5)
         if line:
             subprocess.run(["xdotool", "type", "--clearmodifiers", "--delay", "6", "--", line],
                            check=False, timeout=30)
+
+
+TERMINAL_HINTS = ("term", "rex", "kitty", "alacritty", "konsole", "tilix", "xterm",
+                  "wezterm", "foot", "terminator", "ghostty", "guake", "tilda", "urxvt")
+
+
+def _active_window_class():
+    try:
+        wid = subprocess.run(["xdotool", "getactivewindow"], capture_output=True,
+                             text=True, timeout=2).stdout.strip()
+        out = subprocess.run(["xprop", "-id", wid, "WM_CLASS"], capture_output=True,
+                             text=True, timeout=2).stdout
+        return out.lower()
+    except Exception:
+        return ""
+
+
+def _clipboard(op, data=None):
+    cmd = ["xclip", "-selection", "clipboard"]
+    if op == "get":
+        targets = subprocess.run(cmd + ["-o", "-t", "TARGETS"], capture_output=True,
+                                 text=True, timeout=2).stdout
+        if "UTF8_STRING" not in targets and "text/plain" not in targets:
+            return None  # empty, or an image/file we can't restore: leave it alone
+        return subprocess.run(cmd + ["-o"], capture_output=True, timeout=2).stdout
+    # xclip stays running to serve the selection; don't wait for it.
+    p = subprocess.Popen(cmd + ["-i"], stdin=subprocess.PIPE,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    p.communicate(data, timeout=2)
+    return True
+
+
+def _paste_text(text):
+    try:
+        saved = _clipboard("get")
+        _clipboard("set", text.encode())
+        time.sleep(0.05)
+        cls = _active_window_class()
+        combo = "ctrl+shift+v" if any(h in cls for h in TERMINAL_HINTS) else "ctrl+v"
+        subprocess.run(["xdotool", "key", "--clearmodifiers", combo], check=False, timeout=5)
+        if saved is not None:
+            # Give the app time to read the clipboard before restoring it.
+            threading.Timer(0.6, _clipboard, args=("set", saved)).start()
+        return True
+    except Exception as e:
+        log(f"Paste failed, falling back to typing: {e!r}")
+        return False
 
 
 def _wait_modifiers_released(display, timeout=1.0):
